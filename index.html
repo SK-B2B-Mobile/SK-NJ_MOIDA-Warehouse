@@ -581,7 +581,7 @@ html,body{font-family:var(--font);background:var(--bg);color:var(--t);min-height
   <header class="hdr">
     <div>
       <div class="hdr-brand">STYLEKOREAN_NJ / MOIDA</div>
-      <div class="hdr-credit">Built by David Kim · 2026 · v14.116</div>
+      <div class="hdr-credit">Built by David Kim · 2026 · v14.117</div>
     </div>
     <div class="hdr-right">
       <div class="hdr-clock" id="clock"></div>
@@ -1309,7 +1309,7 @@ function scheduleDraftSave(wid){
   if (!w || w.endT || w.stage !== 'INSP') return;
   const d = draftStat(wid); d.dirty = true;
   clearTimeout(d.timer);
-  d.timer = setTimeout(() => flushDraft(wid), 3000);
+  d.timer = setTimeout(() => flushDraft(wid), 6000);   // v14.117: 3 s -> 6 s — each save holds the server's script lock 1-3 s
 }
 async function flushDraft(wid, force){
   const w = S.works.find(x => x.id === wid); if (!w || w.endT) return;
@@ -4700,17 +4700,61 @@ function renderLiveSyncStat(wid){
   if (el) el.innerHTML = liveSyncHtml(wid);
 }
 
-async function refreshLiveBaseline(wid){
+// v14.117 — the 5 s poll used to fire getLiveScans (cheap, cache only) AND
+// getOrderProgress (reads the sheets) on EVERY tick of EVERY open session, and
+// started the next tick even when the previous one had not answered yet. With
+// 3-4 devices on one order that piled up and made teammates' scans show up late.
+// Now a poll tick (opts.light) (1) is skipped while the previous refresh is still
+// running, (2) asks only for the live scans, and (3) re-reads the saved results
+// only every LIVE_PROG_EVERY_MS — or at once when a teammate's session appears or
+// disappears (that is when saved results change). Every explicit call (before a
+// save, after an error, the Retry button…) still does the full fetch exactly as before.
+let _progCache = {};   // wid -> { res, at } — last good getOrderProgress result
+let _liveIdsSig = {};  // wid -> ids of the OTHER live sessions seen on the previous refresh
+let _liveBusy = {};    // wid -> Date.now() while a refresh is in flight
+const LIVE_PROG_EVERY_MS = 15000;
+async function refreshLiveBaseline(wid, opts){
+  const light = !!(opts && opts.light);
+  // guard window (50 s) is longer than the slowest request timeout (45 s), so a
+  // hung call can never block the poll for good, yet normal ticks never pile up
+  if (light) { const b0 = _liveBusy[wid]; if (b0 && Date.now() - b0.at < 50000) return; }
+  const me = { at: Date.now() };
+  _liveBusy[wid] = me;
+  try { await refreshLiveBaselineRun(wid, light); }
+  finally {
+    if (_liveBusy[wid] === me) delete _liveBusy[wid];   // never clear a NEWER run's marker
+    // a poll tick that finished after the poll was stopped must not leave its caches behind
+    if (light && !_livePollTimers[wid]) { delete _progCache[wid]; delete _liveIdsSig[wid]; }
+  }
+}
+async function refreshLiveBaselineRun(wid, light){
   const w = S.works.find(x => x.id === wid); if (!w || w.endT) return;
-  const [liveOut, endedOut] = await Promise.all([
-    apiOp('getLiveScans', { orderId: w.oid }),
-    // v14.52 — bumped from the 30s default: under heavy concurrent load
-    // this read can queue behind other workers' writes (see Code.gs
-    // v14.52 note on logInspectionResults_) longer than 30s even though
-    // the server call itself is fast and genuinely succeeds — giving up
-    // too early just shows a false "could not check progress" error.
-    apiOp('getOrderProgress', { oid: w.oid }, 45000)
+  // open inspection sessions of this order, so the server need not rely on its cached index
+  const openIds = S.works.filter(x => x.oid === w.oid && x.stage === 'INSP' && !x.endT && x.id !== wid).map(x => x.id);
+  // v14.52 — bumped from the 30s default: under heavy concurrent load
+  // this read can queue behind other workers' writes (see Code.gs
+  // v14.52 note on logInspectionResults_) longer than 30s even though
+  // the server call itself is fast and genuinely succeeds — giving up
+  // too early just shows a false "could not check progress" error.
+  const progCall = () => apiOp('getOrderProgress', { oid: w.oid }, 45000);
+  const pc = _progCache[wid];
+  let fetchedProg = !light || !pc || (Date.now() - pc.at) > LIVE_PROG_EVERY_MS;
+  let [liveOut, endedOut] = await Promise.all([
+    apiOp('getLiveScans', { orderId: w.oid, entryIds: openIds }),
+    fetchedProg ? progCall() : Promise.resolve({ net:true, res: pc.res })
   ]);
+  if (liveOut.net && liveOut.res.ok) {
+    const sig = (liveOut.res.live || []).map(e => e.entryId).filter(id => id !== wid).sort().join(',');
+    const prevSig = _liveIdsSig[wid];
+    const changed = prevSig !== undefined && prevSig !== sig;
+    if (!fetchedProg && changed) { endedOut = await progCall(); fetchedProg = true; } // a teammate started/ended — saved results may have changed
+    // Remember the new set of live sessions only once the saved results have been
+    // re-read successfully for it (or nothing changed). If that re-read FAILED the old
+    // value stays, so the next tick sees the change again and retries at once — otherwise
+    // a teammate who just ended would vanish from the totals for a whole cache period.
+    if (prevSig === undefined || !changed || (fetchedProg && endedOut.net && endedOut.res.ok)) _liveIdsSig[wid] = sig;
+  }
+  if (fetchedProg && endedOut.net && endedOut.res.ok) _progCache[wid] = { res: endedOut.res, at: Date.now() };
   // v12.6 — if either call failed (flaky network), keep the last-known-good
   // baseline instead of overwriting it with a partial/empty one. Without
   // this, a single dropped request made completed items flicker back to
@@ -4886,13 +4930,14 @@ function startLivePoll(wid){
   if (_hasLive()) pushMyLiveScan(wid);
   let _hbTick = 0;
   _livePollTimers[wid] = setInterval(() => {
-    refreshLiveBaseline(wid);
-    if (++_hbTick % 12 === 0 && _hasLive()) { pushMyLiveScan(wid); const dd = draftStat(wid); if (dd.dirty || dd.ok === false || dd.ok === null) flushDraft(wid, true); }
-  }, 5000);
+    refreshLiveBaseline(wid, { light:true });
+    if (++_hbTick % 15 === 0 && _hasLive()) { pushMyLiveScan(wid); const dd = draftStat(wid); if (dd.dirty || dd.ok === false || dd.ok === null) flushDraft(wid, true); }
+  }, 4000);   // v14.117: 5 s -> 4 s (light ticks; heartbeat still every 60 s = 15 ticks)
 }
 function stopLivePoll(wid){
   clearInterval(_livePollTimers[wid]);
   delete _livePollTimers[wid];
+  delete _progCache[wid]; delete _liveIdsSig[wid]; delete _liveBusy[wid];
   delete _liveBaseline[wid];
   delete _liveContributors[wid];
   delete _liveSyncedOnce[wid];
@@ -6668,6 +6713,8 @@ function migrateWidKeyedState(oldId, newId){
   if (_liveSyncedOnce[oldId])  { _liveSyncedOnce[newId] = true; delete _liveSyncedOnce[oldId]; }
   if (_liveSyncStartedAt[oldId]) { _liveSyncStartedAt[newId] = _liveSyncStartedAt[oldId]; delete _liveSyncStartedAt[oldId]; }
   if (_livePollTimers[oldId])  { clearInterval(_livePollTimers[oldId]); delete _livePollTimers[oldId]; }
+  // v14.117 — the new poll caches start empty under the new id (first tick re-reads everything)
+  delete _progCache[oldId]; delete _liveIdsSig[oldId]; delete _liveBusy[oldId];
 }
 
 // ══════════════════════════════════════════════════════
