@@ -590,7 +590,7 @@ html,body{font-family:var(--font);background:var(--bg);color:var(--t);min-height
   <header class="hdr">
     <div>
       <div class="hdr-brand">STYLEKOREAN_NJ / MOIDA</div>
-      <div class="hdr-credit">Built by David Kim · 2026 · v14.118</div>
+      <div class="hdr-credit">Built by David Kim · 2026 · v14.119</div>
     </div>
     <div class="hdr-right">
       <div class="hdr-clock" id="clock"></div>
@@ -3284,7 +3284,7 @@ let _postIssue = null;
 function _pie(v){ return String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'); }
 window.openPostIssueModal = async function(oid){
   toast('Loading...', '');
-  const out = await apiOp('getOrderProgress', { oid }, 30000);
+  const out = await apiOp('getOrderProgress', { oid, fresh: true }, 30000);
   if (!out.net || !out.res || !out.res.ok) { toast('⚠ 오더 정보를 불러오지 못했습니다 — 다시 시도해주세요', 'err'); return; }
   const skus = (out.res.skus || []).map(x => ({
     key: x.barcode || x.sku, sku: x.sku, barcode: x.barcode, name: x.name,
@@ -4722,10 +4722,19 @@ function renderLiveSyncStat(wid){
 // only every LIVE_PROG_EVERY_MS — or at once when a teammate's session appears or
 // disappears (that is when saved results change). Every explicit call (before a
 // save, after an error, the Retry button…) still does the full fetch exactly as before.
-let _progCache = {};   // wid -> { res, at } — last good getOrderProgress result
+//
+// v14.119 — "progress version". Code.gs v14.117 puts a token (pv) on every
+// getLiveScans (cache only, ~80 ms) and getOrderProgress answer; the token changes
+// whenever saved results (or the pick list) change. A poll tick now re-reads the saved
+// results only when the token differs from the one of the last read — or, as a safety
+// net, once a minute. Explicit calls and the other one-off reads send fresh:true, so
+// they always get an exact, uncached answer. Against an older Code.gs (no token) this
+// falls back to the v14.117 behaviour (re-read every 15 s).
+let _progCache = {};   // wid -> { res, at, pv } — last good getOrderProgress result (pv = its progress token)
 let _liveIdsSig = {};  // wid -> ids of the OTHER live sessions seen on the previous refresh
 let _liveBusy = {};    // wid -> Date.now() while a refresh is in flight
-const LIVE_PROG_EVERY_MS = 15000;
+const LIVE_PROG_EVERY_MS = 15000;   // server without progress tokens: re-read this often
+const LIVE_PROG_MAX_MS = 60000;     // with tokens: re-read at least this often (safety net)
 async function refreshLiveBaseline(wid, opts){
   const light = !!(opts && opts.light);
   // guard window (50 s) is longer than the slowest request timeout (45 s), so a
@@ -4749,25 +4758,31 @@ async function refreshLiveBaselineRun(wid, light){
   // v14.52 note on logInspectionResults_) longer than 30s even though
   // the server call itself is fast and genuinely succeeds — giving up
   // too early just shows a false "could not check progress" error.
-  const progCall = () => apiOp('getOrderProgress', { oid: w.oid }, 45000);
+  // explicit refreshes (!light) ask for an exact answer (fresh:true); poll ticks may be served a
+  // result computed for the same progress token within the last 45 s
+  const progCall = (fresh) => apiOp('getOrderProgress', fresh ? { oid: w.oid, fresh: true } : { oid: w.oid }, 45000);
   const pc = _progCache[wid];
-  let fetchedProg = !light || !pc || (Date.now() - pc.at) > LIVE_PROG_EVERY_MS;
+  const pvOn = !!(pc && pc.pv);
+  let fetchedProg = !light || !pc || (Date.now() - pc.at) > (pvOn ? LIVE_PROG_MAX_MS : LIVE_PROG_EVERY_MS);
   let [liveOut, endedOut] = await Promise.all([
     apiOp('getLiveScans', { orderId: w.oid, entryIds: openIds }),
-    fetchedProg ? progCall() : Promise.resolve({ net:true, res: pc.res })
+    fetchedProg ? progCall(true) : Promise.resolve({ net:true, res: pc.res })
   ]);
   if (liveOut.net && liveOut.res.ok) {
     const sig = (liveOut.res.live || []).map(e => e.entryId).filter(id => id !== wid).sort().join(',');
     const prevSig = _liveIdsSig[wid];
     const changed = prevSig !== undefined && prevSig !== sig;
-    if (!fetchedProg && changed) { endedOut = await progCall(); fetchedProg = true; } // a teammate started/ended — saved results may have changed
+    // saved results changed since the last read: the progress token moved, or a teammate started/ended
+    const lpv = liveOut.res.pv;
+    const pvChanged = !fetchedProg && pvOn && typeof lpv === 'string' && lpv !== '' && lpv !== pc.pv;
+    if (!fetchedProg && (changed || pvChanged)) { endedOut = await progCall(false); fetchedProg = true; }
     // Remember the new set of live sessions only once the saved results have been
     // re-read successfully for it (or nothing changed). If that re-read FAILED the old
     // value stays, so the next tick sees the change again and retries at once — otherwise
     // a teammate who just ended would vanish from the totals for a whole cache period.
     if (prevSig === undefined || !changed || (fetchedProg && endedOut.net && endedOut.res.ok)) _liveIdsSig[wid] = sig;
   }
-  if (fetchedProg && endedOut.net && endedOut.res.ok) _progCache[wid] = { res: endedOut.res, at: Date.now() };
+  if (fetchedProg && endedOut.net && endedOut.res.ok) _progCache[wid] = { res: endedOut.res, at: Date.now(), pv: (typeof endedOut.res.pv === 'string' ? endedOut.res.pv : '') };
   // v12.6 — if either call failed (flaky network), keep the last-known-good
   // baseline instead of overwriting it with a partial/empty one. Without
   // this, a single dropped request made completed items flicker back to
@@ -7404,7 +7419,7 @@ async function getPrintReadyProgress(oid){
   // refreshLiveBaseline above. A slow-but-successful server call shouldn't
   // surface as "Could not check progress".
   if (!hasActiveInsp) {
-    const endedOnly = await apiOp('getOrderProgress', { oid }, 45000);
+    const endedOnly = await apiOp('getOrderProgress', { oid, fresh: true }, 45000);
     // v14.53 — route_ on the server now always returns ok:false + the real
     // error/stack instead of letting an exception crash the whole request
     // (see Code.gs). Surface it here so the browser console shows the
@@ -7416,7 +7431,7 @@ async function getPrintReadyProgress(oid){
 
   const [liveOut, endedOut] = await Promise.all([
     apiOp('getLiveScans', { orderId: oid }),
-    apiOp('getOrderProgress', { oid }, 45000)
+    apiOp('getOrderProgress', { oid, fresh: true }, 45000)
   ]);
   if (!endedOut.net) console.warn('getOrderProgress: network/timeout failure', oid);
   else if (!endedOut.res.ok) console.warn('getOrderProgress: server returned an error', oid, endedOut.res);
