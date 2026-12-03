@@ -301,7 +301,16 @@ html,body{font-family:var(--font);background:var(--bg);color:var(--t);min-height
 /* v14.94 — checklist row (skuRowHtml): 4-column grid so SKU never wraps and the qty never overlaps */
 .sku-row.sk2{display:grid;grid-template-columns:20px minmax(0,1fr) auto auto;column-gap:9px;row-gap:3px;align-items:center;padding:9px 10px}
 .sku-row.sk2 .sku-check{grid-row:1 / span 2;align-self:start;margin-top:1px}
-.sku-row.sk2 .sk-sku{grid-column:2;font-family:var(--mono);font-weight:800;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sku-row.sk2 .sk-sku{grid-column:2;font-family:var(--mono);font-weight:800;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
+/* v14.118 — rack/location chip next to the SKU on line 1. It lives INSIDE the
+   existing one-line SKU cell, is smaller than the SKU text line (font 10px,
+   line-height 1, 2px padding, border drawn with inset box-shadow so it adds no
+   height) and never wraps, so every row keeps exactly the same size. The SKU
+   text shrinks with an ellipsis first; the chip takes at most 48% of the cell. */
+.sku-row.sk2 .sk-t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sku-row.sk2 .sk-loc{flex:0 1 auto;min-width:0;max-width:48%;display:inline-flex;align-items:center;gap:3px;font-family:var(--mono);font-size:10px;font-weight:700;line-height:1;padding:2px 6px;border-radius:5px;color:var(--teal);background:var(--teal-bg);box-shadow:inset 0 0 0 1px var(--teal-bd)}
+.sku-row.sk2 .sk-loc .pin{flex:none}
+.sku-row.sk2 .sk-loc .lt{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sku-row.sk2 .sk-nm{grid-column:2;color:var(--t3);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sku-row.sk2 .sk-bc{font-family:var(--mono);color:var(--t2)}
 .sku-row.sk2 .sk-qty{grid-column:3;grid-row:1 / span 2;font-size:14px;text-align:right}
@@ -581,7 +590,7 @@ html,body{font-family:var(--font);background:var(--bg);color:var(--t);min-height
   <header class="hdr">
     <div>
       <div class="hdr-brand">STYLEKOREAN_NJ / MOIDA</div>
-      <div class="hdr-credit">Built by David Kim · 2026 · v14.117</div>
+      <div class="hdr-credit">Built by David Kim · 2026 · v14.118</div>
     </div>
     <div class="hdr-right">
       <div class="hdr-clock" id="clock"></div>
@@ -2492,7 +2501,8 @@ function skuRowHtml(it, st, wid){
   // qty column ("300/300" + "you: 0 · others: 300") squeeze the SKU column
   // until the SKU wrapped onto 2 lines and collided with the qty. Now:
   //   line 1: SKU (always ONE line, ellipsis)            qty   🚩
-  //   line 2: barcode · product name · rack (one line, ellipsis)
+  //   line 2: barcode · product name (one line, ellipsis)
+  //   (v14.118: the rack now shows as a small chip on line 1, right after the SKU)
   //   line 3 (only when needed): pallet/box tags + ✂ SPLIT      you · others
   // which-pallet tags (v14.67) + "Unassigned N" + the SPLIT button (v14.89)
   // all live on line 3. SPLIT opens openSkuBoxModal when this worker has own
@@ -2524,10 +2534,13 @@ function skuRowHtml(it, st, wid){
   const whoHtml = others > 0 ? `<span class="sk-who" title="Your own count vs. teammates' / already-saved count">you ${mine} · others ${others}</span>` : '';
   const footHtml = (tagsHtml || whoHtml)
     ? `<div class="sk-foot"><div class="sk-tags">${tagsHtml}</div>${whoHtml}</div>` : '';
-  const sub = [it.barcode ? `<span class="sk-bc">${esc(it.barcode)}</span>` : '', esc(it.name || ''), esc(it.rack || '')].filter(Boolean).join(' · ');
+  const sub = [it.barcode ? `<span class="sk-bc">${esc(it.barcode)}</span>` : '', esc(it.name || '')].filter(Boolean).join(' · ')
+    // v14.118 — an item with no barcode AND no name used to show its rack on line 2; keep that line's height when the rack moves up to line 1
+    || (it.rack ? '&nbsp;' : '');
+  const rackChip = it.rack ? `<span class="sk-loc"><svg class="pin" viewBox="0 0 16 16" width="9" height="9" aria-hidden="true"><path fill="currentColor" d="M8 0a5 5 0 0 0-5 5c0 3.6 5 10.2 5 10.2S13 8.6 13 5a5 5 0 0 0-5-5Zm0 7a2 2 0 1 1 0-4 2 2 0 0 1 0 4Z"/></svg><span class="lt">${esc(it.rack)}</span></span>` : '';
   return `<div class="sku-row sk2 ${cls}" id="skurow_${wid}_${skuIdSafe(key)}">
     <div class="sku-check ${issue?'issue':(ok?'ok':'')}" title="탭해서 제품 정보 확인" onclick="event.stopPropagation();openSkuDetailModal('${wid}','${keyEsc}')">${issue ? '<i class="ri-flag-2-fill"></i>' : (ok ? '<i class="ri-check-line"></i>' : '')}</div>
-    <div class="sk-sku">${esc(it.sku || '—')}</div>
+    <div class="sk-sku"><span class="sk-t">${esc(it.sku || '—')}</span>${rackChip}</div>
     <div class="sk-nm">${sub}</div>
     <div class="sku-row-qty sk-qty" style="color:${issue?'var(--red)':ok?'var(--green)':got>0?'var(--amber)':'var(--t3)'}">${qtyHtml}</div>
     <button class="btn btn-sm sk-flag" style="border-color:${issue?'var(--red-bd)':'var(--amber-bd)'};background:${issue?'var(--red-bg)':'var(--bg4)'}" title="Report issue (expired / not found / out of stock / damaged / other)" onclick="openSkuIssueModal('${wid}','${keyEsc}')"><i class="ri-flag-2-line" style="color:${issue?'var(--red)':'var(--amber)'};font-size:15px"></i></button>
